@@ -1,4 +1,4 @@
-# ⚡ ThunderDock (v4.2) — Tactical War Thunder Mod Manager
+# ⚡ ThunderDock (v4.3) — Tactical War Thunder Mod Manager
 
 A fast, standalone native Windows mod manager for **War Thunder** with separated **USER SKINS** and **USER MODS** modes, full **LIVE Server & DEV Server** separation, an integrated **Sound Mod Control Deck**, automatic **Sound & Localization Mod recognition**, official **War Thunder 3D vehicle renders**, built-in **WT Live** 1-click installs, and an **automatic in-place Self-Updater**.
 
@@ -25,8 +25,8 @@ A fast, standalone native Windows mod manager for **War Thunder** with separated
 
 ## Updating ThunderDock
 
-- **Automatic Zip Update**: Just download the latest `ThunderDock_EXE.zip` to your Downloads folder — ThunderDock v4.2+ detects it automatically and updates itself in place without touching your mods or settings.
-- **Automatic GitHub Update Checks**: Paste this repository URL (`https://github.com/<your-username>/<your-repo>`) into **Settings → Updates** so ThunderDock checks GitHub Releases on startup and updates in 1 click.
+- **Automatic Zip Update**: Just download the latest `ThunderDock_EXE.zip` to your Downloads folder — ThunderDock v4.3+ detects it automatically and updates itself in place without touching your mods or settings.
+- **Automatic GitHub Update Checks**: Paste this repository URL (`https://github.com/Jay4DOT/ThunderDock---War-Thunder-Mod-Manager`) into **Settings → Updates** so ThunderDock checks GitHub Releases on startup and updates in 1 click.
 
 ## License
 

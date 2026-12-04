@@ -1256,6 +1256,8 @@ namespace ThunderDock
                         if (m.DevMods == null) m.DevMods = new List<ModRecord>();
                         if (string.IsNullOrEmpty(m.ActiveServer)) m.ActiveServer = "live";
                         if (m.Settings == null) m.Settings = new AppSettings();
+                        if (string.IsNullOrWhiteSpace(m.Settings.UpdateUrl))
+                            m.Settings.UpdateUrl = SelfUpdater.DefaultRepoUrl;
                         if (string.IsNullOrEmpty(m.WtDir) || !Directory.Exists(m.WtDir))
                             m.WtDir = GuessWarThunderDir();
                         if (string.IsNullOrEmpty(m.DevWtDir) || !Directory.Exists(m.DevWtDir))
@@ -2949,6 +2951,508 @@ namespace ThunderDock
             MouseEnter += delegate { if (!Focused && FindForm() != null && FindForm().ContainsFocus) Focus(); };
         }
     }
+    // =========================================================================
+    // Virtual Owner-Drawn Mod Grid (0 child HWNDs per card, 60fps even with 1000+ skins)
+    // =========================================================================
+    public class VirtualModGrid : Control
+    {
+        private readonly VScrollBar _vscroll;
+        private readonly List<ModRecord> _items = new List<ModRecord>();
+        private readonly Dictionary<string, Bitmap> _bmpCache = new Dictionary<string, Bitmap>();
+        private readonly LinkedList<string> _lruOrder = new LinkedList<string>();
+        private readonly HashSet<string> _loadingKeys = new HashSet<string>();
+        private readonly object _cacheLock = new object();
+        private const int MaxCachedBitmaps = 64;
+
+        private Size _cardSize = new Size(256, 208);
+        private bool _showBrowseCard = true;
+        private bool _isSkinsMode = true;
+        private string _selectedId = null;
+        private string _wtDir = "";
+        private int _hoverIndex = -1;
+        private int _hoverSwitchIndex = -1;
+        private int _dataToken = 0;
+
+        private const int PadLeft = 20;
+        private const int PadTop = 10;
+        private const int PadRight = 14;
+        private const int PadBottom = 20;
+        private const int Gap = 14;
+
+        private static readonly Font FontCardTitle = new Font("Segoe UI", 9.75f, FontStyle.Bold);
+        private static readonly Font FontCardSub = new Font("Segoe UI", 8f);
+        private static readonly Font FontBadge = new Font("Segoe UI", 7.25f, FontStyle.Bold);
+        private static readonly Font FontPlaceholder = new Font("Segoe UI", 11.5f, FontStyle.Bold);
+        private static readonly Font FontBrowsePlus = new Font("Segoe UI", 24f, FontStyle.Bold);
+        private static readonly Font FontBrowseTitle = new Font("Segoe UI", 10.5f, FontStyle.Bold);
+        private static readonly Font FontBrowseSub = new Font("Segoe UI", 8.25f);
+
+        public Action<string> OnSelectMod;
+        public Action<ModRecord> OnToggleMod;
+        public Action OnBrowseClick;
+
+        public VirtualModGrid()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            UpdateStyles();
+            BackColor = Theme.BgWindow;
+
+            _vscroll = new VScrollBar { Dock = DockStyle.Right, Width = 16, Visible = false };
+            _vscroll.Scroll += delegate { Invalidate(); };
+            _vscroll.ValueChanged += delegate { Invalidate(); };
+            Controls.Add(_vscroll);
+        }
+
+        public void SetData(List<ModRecord> items, Size cardSize, bool showBrowseCard, bool isSkinsMode, string selectedId, string wtDir)
+        {
+            bool sizeChanged = _cardSize != cardSize || _wtDir != wtDir;
+            _items.Clear();
+            if (items != null) _items.AddRange(items);
+            _cardSize = cardSize;
+            _showBrowseCard = showBrowseCard;
+            _isSkinsMode = isSkinsMode;
+            _selectedId = selectedId;
+            _wtDir = wtDir ?? "";
+            _hoverIndex = -1;
+            _hoverSwitchIndex = -1;
+
+            if (sizeChanged) ClearBitmapCache();
+            RecalcScrollBar();
+            Invalidate();
+        }
+
+        public void SetSelectedId(string modId)
+        {
+            if (_selectedId == modId) return;
+            _selectedId = modId;
+            Invalidate();
+        }
+
+        public void ClearBitmapCache()
+        {
+            Interlocked.Increment(ref _dataToken);
+            lock (_cacheLock)
+            {
+                foreach (Bitmap b in _bmpCache.Values)
+                {
+                    try { if (b != null) b.Dispose(); } catch { }
+                }
+                _bmpCache.Clear();
+                _lruOrder.Clear();
+                _loadingKeys.Clear();
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) ClearBitmapCache();
+            base.Dispose(disposing);
+        }
+
+        private int TotalSlots { get { return (_showBrowseCard ? 1 : 0) + _items.Count; } }
+
+        private int GetColumns()
+        {
+            int availW = ClientSize.Width - (_vscroll.Visible ? _vscroll.Width : 0) - PadLeft - PadRight;
+            if (availW < _cardSize.Width) return 1;
+            return Math.Max(1, (availW + Gap) / (_cardSize.Width + Gap));
+        }
+
+        private void RecalcScrollBar()
+        {
+            int total = TotalSlots;
+            if (total == 0)
+            {
+                _vscroll.Visible = false;
+                _vscroll.Value = 0;
+                return;
+            }
+            int availW = ClientSize.Width - PadLeft - PadRight - 16;
+            int cols = Math.Max(1, (availW + Gap) / (_cardSize.Width + Gap));
+            int rows = (total + cols - 1) / cols;
+            int contentH = PadTop + rows * (_cardSize.Height + Gap) + PadBottom;
+            int viewH = Math.Max(1, ClientSize.Height);
+
+            if (contentH <= viewH)
+            {
+                _vscroll.Visible = false;
+                _vscroll.Value = 0;
+            }
+            else
+            {
+                _vscroll.Visible = true;
+                _vscroll.Minimum = 0;
+                _vscroll.LargeChange = Math.Max(40, viewH);
+                _vscroll.SmallChange = 48;
+                _vscroll.Maximum = contentH;
+                int maxVal = Math.Max(0, contentH - viewH);
+                if (_vscroll.Value > maxVal) _vscroll.Value = maxVal;
+            }
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            RecalcScrollBar();
+            Invalidate();
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (!_vscroll.Visible) return;
+            int step = Math.Max(48, (_cardSize.Height + Gap) / 2);
+            int delta = -(e.Delta / 120) * step;
+            int maxVal = Math.Max(0, _vscroll.Maximum - _vscroll.LargeChange + 1);
+            int next = Math.Max(0, Math.Min(maxVal, _vscroll.Value + delta));
+            if (next != _vscroll.Value)
+            {
+                _vscroll.Value = next;
+                Invalidate();
+            }
+        }
+
+        private Rectangle GetSlotRect(int slotIdx, int cols, int scrollY)
+        {
+            int row = slotIdx / cols;
+            int col = slotIdx % cols;
+            int x = PadLeft + col * (_cardSize.Width + Gap);
+            int y = PadTop + row * (_cardSize.Height + Gap) - scrollY;
+            return new Rectangle(x, y, _cardSize.Width, _cardSize.Height);
+        }
+
+        private Rectangle GetSwitchRect(Rectangle cardRect)
+        {
+            int imgH = _cardSize.Height - 78;
+            return new Rectangle(cardRect.X + _cardSize.Width - 56, cardRect.Y + imgH + 34, 44, 24);
+        }
+
+        private int HitTestSlot(Point pt, out bool hitSwitch)
+        {
+            hitSwitch = false;
+            int total = TotalSlots;
+            if (total == 0) return -1;
+            int cols = GetColumns();
+            int scrollY = _vscroll.Visible ? _vscroll.Value : 0;
+            int rowH = _cardSize.Height + Gap;
+            int yInContent = pt.Y + scrollY - PadTop;
+            if (yInContent < 0) return -1;
+            int row = yInContent / rowH;
+            int xInContent = pt.X - PadLeft;
+            if (xInContent < 0) return -1;
+            int col = xInContent / (_cardSize.Width + Gap);
+            if (col >= cols) return -1;
+            int idx = row * cols + col;
+            if (idx < 0 || idx >= total) return -1;
+
+            Rectangle r = GetSlotRect(idx, cols, scrollY);
+            if (!r.Contains(pt)) return -1;
+
+            int modIdx = _showBrowseCard ? idx - 1 : idx;
+            if (modIdx >= 0 && GetSwitchRect(r).Contains(pt)) hitSwitch = true;
+            return idx;
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            if (!Focused && FindForm() != null && FindForm().ContainsFocus) Focus();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            bool hitSw;
+            int idx = HitTestSlot(e.Location, out hitSw);
+            int swIdx = hitSw ? idx : -1;
+            Cursor = idx >= 0 ? Cursors.Hand : Cursors.Default;
+            if (idx != _hoverIndex || swIdx != _hoverSwitchIndex)
+            {
+                _hoverIndex = idx;
+                _hoverSwitchIndex = swIdx;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hoverIndex != -1 || _hoverSwitchIndex != -1)
+            {
+                _hoverIndex = -1;
+                _hoverSwitchIndex = -1;
+                Cursor = Cursors.Default;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            Focus();
+            bool hitSw;
+            int idx = HitTestSlot(e.Location, out hitSw);
+            if (idx < 0) return;
+
+            if (_showBrowseCard && idx == 0)
+            {
+                if (OnBrowseClick != null) OnBrowseClick();
+                return;
+            }
+
+            int modIdx = _showBrowseCard ? idx - 1 : idx;
+            if (modIdx < 0 || modIdx >= _items.Count) return;
+            ModRecord mod = _items[modIdx];
+
+            if (hitSw)
+            {
+                if (OnToggleMod != null) OnToggleMod(mod);
+            }
+            else
+            {
+                _selectedId = mod.Id;
+                Invalidate();
+                if (OnSelectMod != null) OnSelectMod(mod.Id);
+            }
+        }
+
+        private Bitmap GetOrRequestBitmap(ModRecord mod, int cw, int ch)
+        {
+            string cacheKey = mod.Id + "|" + (mod.Thumbnail ?? "") + "|" + cw + "x" + ch;
+            lock (_cacheLock)
+            {
+                Bitmap existing;
+                if (_bmpCache.TryGetValue(cacheKey, out existing))
+                {
+                    return existing;
+                }
+                if (_loadingKeys.Contains(cacheKey)) return null;
+                _loadingKeys.Add(cacheKey);
+            }
+
+            int token = _dataToken;
+            string wtDirSnap = _wtDir;
+            ModRecord modRef = mod;
+            string thumbPath = mod.Thumbnail;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Bitmap result = null;
+                try
+                {
+                    if (!string.IsNullOrEmpty(thumbPath) && File.Exists(thumbPath))
+                    {
+                        Image raw = WTLiveClient.LoadImageFromPathOrUrl(thumbPath);
+                        if (raw != null)
+                        {
+                            result = Theme.ResizeCover(raw, cw, ch);
+                            raw.Dispose();
+                        }
+                    }
+                    else if (modRef.Type == "userskin" || modRef.Type == "usersight")
+                    {
+                        string vehId;
+                        string vehPath = VehicleArtResolver.GetOrFetchVehicleImagePath(modRef, wtDirSnap, out vehId);
+                        if (!string.IsNullOrEmpty(vehPath) && File.Exists(vehPath))
+                        {
+                            Image raw = WTLiveClient.LoadImageFromPathOrUrl(vehPath);
+                            if (raw != null)
+                            {
+                                result = Theme.ResizeVehicleStudio(raw, cw, ch);
+                                raw.Dispose();
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                if (token != _dataToken || IsDisposed)
+                {
+                    if (result != null) { try { result.Dispose(); } catch { } }
+                    return;
+                }
+
+                lock (_cacheLock)
+                {
+                    _loadingKeys.Remove(cacheKey);
+                    if (result != null)
+                    {
+                        if (_bmpCache.ContainsKey(cacheKey))
+                        {
+                            try { _bmpCache[cacheKey].Dispose(); } catch { }
+                            _bmpCache[cacheKey] = result;
+                        }
+                        else
+                        {
+                            _bmpCache[cacheKey] = result;
+                            _lruOrder.AddLast(cacheKey);
+                            while (_lruOrder.Count > MaxCachedBitmaps)
+                            {
+                                string oldest = _lruOrder.First.Value;
+                                _lruOrder.RemoveFirst();
+                                Bitmap oldBmp;
+                                if (_bmpCache.TryGetValue(oldest, out oldBmp))
+                                {
+                                    _bmpCache.Remove(oldest);
+                                    try { if (oldBmp != null) oldBmp.Dispose(); } catch { }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (result != null && !IsDisposed && IsHandleCreated)
+                {
+                    try { BeginInvoke((Action)delegate { if (!IsDisposed) Invalidate(); }); } catch { }
+                }
+            });
+
+            return null;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.BgWindow);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            int total = TotalSlots;
+            if (total == 0) return;
+
+            int cols = GetColumns();
+            int scrollY = _vscroll.Visible ? _vscroll.Value : 0;
+            int rowH = _cardSize.Height + Gap;
+            int firstRow = Math.Max(0, (scrollY - PadTop) / rowH);
+            int lastRow = Math.Min((total - 1) / cols, (scrollY + ClientSize.Height - PadTop) / rowH + 1);
+
+            for (int row = firstRow; row <= lastRow; row++)
+            {
+                for (int col = 0; col < cols; col++)
+                {
+                    int idx = row * cols + col;
+                    if (idx >= total) break;
+                    Rectangle r = GetSlotRect(idx, cols, scrollY);
+                    if (r.Bottom < 0 || r.Top > ClientSize.Height) continue;
+
+                    if (_showBrowseCard && idx == 0)
+                        DrawBrowseCard(g, r, idx == _hoverIndex);
+                    else
+                    {
+                        int modIdx = _showBrowseCard ? idx - 1 : idx;
+                        if (modIdx >= 0 && modIdx < _items.Count)
+                            DrawModCard(g, r, _items[modIdx], idx == _hoverIndex, idx == _hoverSwitchIndex);
+                    }
+                }
+            }
+        }
+
+        private void DrawBrowseCard(Graphics g, Rectangle r, bool hovered)
+        {
+            Color fill = hovered ? Theme.BgSurfaceHov : Theme.BgSidebar;
+            Color border = _isSkinsMode ? Theme.Accent : Theme.Emerald;
+            using (GraphicsPath gp = Theme.RoundedRect(r, 12))
+            {
+                using (SolidBrush br = new SolidBrush(fill)) g.FillPath(br, gp);
+                using (Pen p = new Pen(border, 2))
+                {
+                    p.DashStyle = DashStyle.Dash;
+                    g.DrawPath(p, gp);
+                }
+            }
+
+            int midY = r.Y + r.Height / 2;
+            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            {
+                using (SolidBrush bPlus = new SolidBrush(_isSkinsMode ? Theme.AccentSoft : Theme.EmeraldSoft))
+                    g.DrawString("+", FontBrowsePlus, bPlus, new Rectangle(r.X + 10, midY - 58, r.Width - 20, 38), sf);
+                using (SolidBrush bTitle = new SolidBrush(Theme.TextPrimary))
+                    g.DrawString(_isSkinsMode ? "WT Live Skins" : "WT Live Mods", FontBrowseTitle, bTitle, new Rectangle(r.X + 10, midY - 16, r.Width - 20, 26), sf);
+                using (SolidBrush bSub = new SolidBrush(Theme.TextMuted))
+                    g.DrawString(_isSkinsMode ? "Browse vehicle camouflages\nwith 1-click install" : "Browse sound mods, sights\n& missions with 1-click install", FontBrowseSub, bSub, new Rectangle(r.X + 10, midY + 14, r.Width - 20, 36), sf);
+            }
+        }
+
+        private void DrawModCard(Graphics g, Rectangle r, ModRecord mod, bool hovered, bool hoverSwitch)
+        {
+            bool sel = mod.Id == _selectedId;
+            Color fill = sel ? Theme.BgSelected : (hovered ? Theme.BgSurfaceHov : Theme.BgSurface);
+            Color border = sel ? Theme.Accent : (hovered ? Theme.BorderHover : Theme.BorderSubtle);
+            int bw = sel ? 2 : 1;
+
+            using (GraphicsPath gp = Theme.RoundedRect(r, 12))
+            {
+                using (SolidBrush br = new SolidBrush(fill)) g.FillPath(br, gp);
+                using (Pen p = new Pen(border, bw)) g.DrawPath(p, gp);
+            }
+
+            int imgH = _cardSize.Height - 78;
+            Rectangle imgRect = new Rectangle(r.X + 2, r.Y + 2, r.Width - 4, imgH);
+            Color[] bCols = Theme.GetBadgeColors(mod.Type);
+            string typeLbl = Theme.GetTypeLabel(mod.Type);
+
+            Bitmap bmp = GetOrRequestBitmap(mod, imgRect.Width, imgRect.Height);
+            GraphicsState st = g.Save();
+            using (GraphicsPath imgGp = Theme.TopRoundedRect(imgRect, 10))
+            {
+                g.SetClip(imgGp);
+                if (bmp != null)
+                {
+                    lock (_cacheLock)
+                    {
+                        try { g.DrawImage(bmp, imgRect); } catch { }
+                    }
+                }
+                else
+                {
+                    using (LinearGradientBrush lgb = new LinearGradientBrush(imgRect, bCols[0], Theme.BgInput, 135f))
+                        g.FillRectangle(lgb, imgRect);
+                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(205, 255, 255, 255)))
+                    using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                        g.DrawString(typeLbl, FontPlaceholder, sb, imgRect, sf);
+                }
+            }
+            g.Restore(st);
+
+            // Top-left type badge
+            SizeF bsz = g.MeasureString(typeLbl, FontBadge);
+            Rectangle badgeR = new Rectangle(imgRect.X + 8, imgRect.Y + 8, (int)bsz.Width + 12, 19);
+            using (GraphicsPath bgp = Theme.RoundedRect(badgeR, 5))
+            using (SolidBrush bbr = new SolidBrush(Color.FromArgb(228, bCols[0])))
+                g.FillPath(bbr, bgp);
+            using (SolidBrush fg = new SolidBrush(bCols[1]))
+            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                g.DrawString(typeLbl, FontBadge, fg, badgeR, sf);
+
+            // Title & status
+            Rectangle titleR = new Rectangle(r.X + 12, r.Y + imgH + 10, r.Width - 24, 22);
+            TextRenderer.DrawText(g, mod.Name ?? "", FontCardTitle, titleR, Theme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            string subTxt = (mod.Enabled ? "● " + I18n.T("active") : "○ " + I18n.T("disabled")) + "  •  " + (mod.InstalledAt ?? "");
+            Rectangle subR = new Rectangle(r.X + 12, r.Y + imgH + 37, r.Width - 76, 18);
+            TextRenderer.DrawText(g, subTxt, FontCardSub, subR, mod.Enabled ? Theme.EmeraldSoft : Theme.TextDim,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            // Pill toggle switch
+            Rectangle swR = GetSwitchRect(r);
+            Color trackCol = mod.Enabled ? (hoverSwitch ? Theme.EmeraldHover : Theme.Emerald) : (hoverSwitch ? Theme.BorderHover : Theme.BgInput);
+            using (GraphicsPath tgp = Theme.RoundedRect(swR, swR.Height / 2))
+            {
+                using (SolidBrush tbr = new SolidBrush(trackCol)) g.FillPath(tbr, tgp);
+                if (!mod.Enabled)
+                {
+                    using (Pen tp = new Pen(Theme.BorderSubtle, 1)) g.DrawPath(tp, tgp);
+                }
+            }
+            int knobSize = swR.Height - 6;
+            int knobX = mod.Enabled ? swR.Right - knobSize - 3 : swR.X + 3;
+            using (SolidBrush kbr = new SolidBrush(Color.White))
+                g.FillEllipse(kbr, knobX, swR.Y + 3, knobSize, knobSize);
+        }
+    }
+
 
     public class RoundedBox : Panel
     {
@@ -3331,7 +3835,8 @@ namespace ThunderDock
     // =========================================================================
     internal static class SelfUpdater
     {
-        public const string CurrentVersion = "v4.2";
+        public const string CurrentVersion = "v4.3";
+        public const string DefaultRepoUrl = "https://github.com/Jay4DOT/ThunderDock---War-Thunder-Mod-Manager";
 
         public class UpdateInfo
         {
@@ -3504,39 +4009,55 @@ namespace ThunderDock
             string cleanUrl = updateUrl.Trim();
             try
             {
-                // Support GitHub repo URLs (https://github.com/owner/repo) via Releases API
+                // Support GitHub repo URLs (https://github.com/owner/repo) via Releases API + main branch fallback
                 Match ghRepo = Regex.Match(cleanUrl, @"^https?://github\.com/([^/\s]+)/([^/\s#?]+?)(?:\.git)?/?$", RegexOptions.IgnoreCase);
                 if (ghRepo.Success)
                 {
-                    string apiUrl = "https://api.github.com/repos/" + ghRepo.Groups[1].Value + "/" + ghRepo.Groups[2].Value + "/releases/latest";
-                    string json = FetchTextQuick(apiUrl);
-                    JavaScriptSerializer js = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
-                    Dictionary<string, object> obj = js.DeserializeObject(json) as Dictionary<string, object>;
-                    if (obj != null)
+                    string owner = ghRepo.Groups[1].Value;
+                    string repo = ghRepo.Groups[2].Value;
+                    string rawMainUrl = "https://raw.githubusercontent.com/" + owner + "/" + repo + "/main/ThunderDock.cs";
+                    try
                     {
-                        string tag = obj.ContainsKey("tag_name") && obj["tag_name"] != null ? obj["tag_name"].ToString().Trim() : "";
-                        string assetUrl = "";
-                        object[] assets = obj.ContainsKey("assets") ? obj["assets"] as object[] : null;
-                        if (assets != null)
+                        string apiUrl = "https://api.github.com/repos/" + owner + "/" + repo + "/releases/latest";
+                        string json = FetchTextQuick(apiUrl);
+                        JavaScriptSerializer js = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+                        Dictionary<string, object> obj = js.DeserializeObject(json) as Dictionary<string, object>;
+                        if (obj != null)
                         {
-                            foreach (object a in assets)
+                            string tag = obj.ContainsKey("tag_name") && obj["tag_name"] != null ? obj["tag_name"].ToString().Trim() : "";
+                            string assetUrl = "";
+                            object[] assets = obj.ContainsKey("assets") ? obj["assets"] as object[] : null;
+                            if (assets != null)
                             {
-                                Dictionary<string, object> ad = a as Dictionary<string, object>;
-                                if (ad == null) continue;
-                                string aname = ad.ContainsKey("name") && ad["name"] != null ? ad["name"].ToString() : "";
-                                string dl = ad.ContainsKey("browser_download_url") && ad["browser_download_url"] != null ? ad["browser_download_url"].ToString() : "";
-                                if (aname.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
+                                foreach (object a in assets)
                                 {
-                                    assetUrl = dl;
-                                    if (aname.IndexOf("EXE", StringComparison.OrdinalIgnoreCase) >= 0) break;
+                                    Dictionary<string, object> ad = a as Dictionary<string, object>;
+                                    if (ad == null) continue;
+                                    string aname = ad.ContainsKey("name") && ad["name"] != null ? ad["name"].ToString() : "";
+                                    string dl = ad.ContainsKey("browser_download_url") && ad["browser_download_url"] != null ? ad["browser_download_url"].ToString() : "";
+                                    if (aname.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
+                                    {
+                                        assetUrl = dl;
+                                        if (aname.IndexOf("EXE", StringComparison.OrdinalIgnoreCase) >= 0) break;
+                                    }
                                 }
                             }
+                            if (string.IsNullOrEmpty(assetUrl)) assetUrl = rawMainUrl;
+                            if (IsNewerVersion(tag, CurrentVersion))
+                                return new UpdateInfo { DownloadUrl = assetUrl, Version = tag, IsOnline = true };
                         }
-                        if (string.IsNullOrEmpty(assetUrl))
-                            assetUrl = "https://raw.githubusercontent.com/" + ghRepo.Groups[1].Value + "/" + ghRepo.Groups[2].Value + "/main/ThunderDock.cs";
-                        if (IsNewerVersion(tag, CurrentVersion))
-                            return new UpdateInfo { DownloadUrl = assetUrl, Version = tag, IsOnline = true };
                     }
+                    catch { }
+
+                    // Fallback: check raw main/ThunderDock.cs directly
+                    try
+                    {
+                        string rawText = FetchTextQuick(rawMainUrl);
+                        string rawVer = ExtractVersionFromSource(rawText);
+                        if (IsNewerVersion(rawVer, CurrentVersion))
+                            return new UpdateInfo { DownloadUrl = rawMainUrl, Version = rawVer, IsOnline = true };
+                    }
+                    catch { }
                     return null;
                 }
 
@@ -3721,7 +4242,7 @@ namespace ThunderDock
         private readonly Dictionary<string, SmoothButton> _tabBtns = new Dictionary<string, SmoothButton>();
         private string _activeTab = "appearance";
 
-        public SettingsDialog(ModEngine engine, Action onChanged)
+        public SettingsDialog(ModEngine engine, Action onChanged, string initialTab = null)
         {
             _engine = engine;
             _onChanged = onChanged;
@@ -3752,6 +4273,8 @@ namespace ThunderDock
             };
 
             rail.Controls.Add(new Label { Text = I18n.T("settings"), Location = new Point(14, 16), AutoSize = true, Font = new Font("Segoe UI", 13f, FontStyle.Bold), ForeColor = Theme.TextPrimary });
+            Label verPill = new Label { Text = "ThunderDock " + SelfUpdater.CurrentVersion, Location = new Point(14, 412), AutoSize = true, Font = new Font("Consolas", 8.5f, FontStyle.Bold), ForeColor = Theme.EmeraldSoft };
+            rail.Controls.Add(verPill);
 
             string[][] tabs = new string[][]
             {
@@ -3805,6 +4328,8 @@ namespace ThunderDock
             Controls.Add(footer);
             Controls.Add(stripe);
 
+            if (!string.IsNullOrEmpty(initialTab) && _tabBtns.ContainsKey(initialTab))
+                _activeTab = initialTab;
             RenderTab();
         }
 
@@ -4081,10 +4606,94 @@ namespace ThunderDock
 
         private void BuildUpdatesTab(AppSettings s)
         {
-            _contentHost.Controls.Add(MakeSectionTitle("Auto-Update & In-Place Updater (" + SelfUpdater.CurrentVersion + ")", 4));
-            _contentHost.Controls.Add(MakeSubLabel("ThunderDock detects new ThunderDock_EXE.zip downloads and updates itself automatically.", 28));
+            if (string.IsNullOrWhiteSpace(s.UpdateUrl)) s.UpdateUrl = SelfUpdater.DefaultRepoUrl;
 
-            RoundedBox autoBox = new RoundedBox { Location = new Point(4, 56), Size = new Size(512, 86), FillColor = Theme.BgSurface, BorderColor = Theme.BorderSubtle, Radius = 10 };
+            _contentHost.Controls.Add(MakeSectionTitle("ThunderDock Updates (" + SelfUpdater.CurrentVersion + ")", 4));
+            _contentHost.Controls.Add(MakeSubLabel("Check GitHub for new versions and download & install in 1 click without losing any mods.", 28));
+
+            // Ask3lad-style 1-Click Update Hero Card
+            RoundedBox heroBox = new RoundedBox { Location = new Point(4, 54), Size = new Size(512, 84), FillColor = Theme.BgSurface, BorderColor = Theme.Accent, Radius = 10 };
+            Label hTitle = new Label { Text = "Check for Updates", Location = new Point(14, 12), AutoSize = true, Font = new Font("Segoe UI", 10f, FontStyle.Bold), ForeColor = Theme.TextPrimary, BackColor = Theme.BgSurface };
+            Label hStatus = new Label { Text = "Current version: " + SelfUpdater.CurrentVersion + "  •  Ready to check GitHub", Location = new Point(14, 36), Size = new Size(295, 36), Font = new Font("Segoe UI", 8.25f), ForeColor = Theme.TextMuted, BackColor = Theme.BgSurface };
+
+            SelfUpdater.UpdateInfo foundOnline = null;
+            SmoothButton btnHeroCheck = new SmoothButton("CHECK NOW", Theme.Accent, Theme.AccentHover, Theme.AccentSoft) { Location = new Point(320, 22), Size = new Size(176, 38) };
+            btnHeroCheck.Click += delegate
+            {
+                if (foundOnline != null)
+                {
+                    btnHeroCheck.Enabled = false;
+                    btnHeroCheck.Text = "DOWNLOADING...";
+                    hStatus.Text = "Downloading & rebuilding " + foundOnline.Version + "...";
+                    SelfUpdater.UpdateInfo target = foundOnline;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            if (!string.IsNullOrEmpty(target.FilePath) && File.Exists(target.FilePath))
+                                SelfUpdater.ApplyUpdateFromFile(target.FilePath, null);
+                            else
+                                SelfUpdater.ApplyUpdateFromUrl(target.DownloadUrl, null);
+                            if (!IsDisposed) BeginInvoke((Action)delegate { Close(); Application.Exit(); });
+                        }
+                        catch (Exception ex)
+                        {
+                            if (!IsDisposed)
+                            {
+                                BeginInvoke((Action)delegate
+                                {
+                                    btnHeroCheck.Enabled = true;
+                                    btnHeroCheck.Text = "DOWNLOAD " + target.Version;
+                                    hStatus.Text = "Update failed: " + ex.Message;
+                                    hStatus.ForeColor = Theme.DangerText;
+                                });
+                            }
+                        }
+                    });
+                    return;
+                }
+
+                btnHeroCheck.Enabled = false;
+                btnHeroCheck.Text = "CHECKING...";
+                hStatus.Text = "Checking GitHub & Downloads folder...";
+                hStatus.ForeColor = Theme.TextMuted;
+                string repoUrl = string.IsNullOrWhiteSpace(s.UpdateUrl) ? SelfUpdater.DefaultRepoUrl : s.UpdateUrl;
+                string dlDir = _engine.ActiveDownloadsDir;
+
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    SelfUpdater.UpdateInfo upd = SelfUpdater.CheckOnlineUpdate(repoUrl);
+                    if (upd == null) upd = SelfUpdater.FindNewestDownloadedUpdate(dlDir);
+                    if (!IsDisposed)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            btnHeroCheck.Enabled = true;
+                            if (upd != null)
+                            {
+                                foundOnline = upd;
+                                hStatus.Text = "New version " + upd.Version + " available! Click to download & update.";
+                                hStatus.ForeColor = Theme.EmeraldSoft;
+                                btnHeroCheck.Text = "DOWNLOAD " + upd.Version;
+                                btnHeroCheck.NormalBg = Theme.Emerald;
+                                btnHeroCheck.HoverBg = Theme.EmeraldHover;
+                                btnHeroCheck.BorderCol = Theme.EmeraldSoft;
+                                btnHeroCheck.Invalidate();
+                            }
+                            else
+                            {
+                                hStatus.Text = "✓ Up to date! You are running the latest version (" + SelfUpdater.CurrentVersion + ").";
+                                hStatus.ForeColor = Theme.EmeraldSoft;
+                                btnHeroCheck.Text = "CHECK NOW";
+                            }
+                        });
+                    }
+                });
+            };
+            heroBox.Controls.Add(hTitle); heroBox.Controls.Add(hStatus); heroBox.Controls.Add(btnHeroCheck);
+            _contentHost.Controls.Add(heroBox);
+
+            RoundedBox autoBox = new RoundedBox { Location = new Point(4, 148), Size = new Size(512, 82), FillColor = Theme.BgSurface, BorderColor = Theme.BorderSubtle, Radius = 10 };
             CheckBox chkAutoZip = new CheckBox
             {
                 Text = "Auto-detect & auto-update when a newer ThunderDock .zip is downloaded",
@@ -4111,7 +4720,7 @@ namespace ThunderDock
             autoBox.Controls.Add(chkAutoZip); autoBox.Controls.Add(chkAutoOnline);
             _contentHost.Controls.Add(autoBox);
 
-            RoundedBox localBox = new RoundedBox { Location = new Point(4, 152), Size = new Size(512, 118), FillColor = Theme.BgSurface, BorderColor = Theme.BorderSubtle, Radius = 10 };
+            RoundedBox localBox = new RoundedBox { Location = new Point(4, 240), Size = new Size(512, 114), FillColor = Theme.BgSurface, BorderColor = Theme.BorderSubtle, Radius = 10 };
             Label l1 = new Label { Text = "Local Update (.zip or .cs)", Location = new Point(14, 10), AutoSize = true, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), ForeColor = Theme.TextPrimary, BackColor = Theme.BgSurface };
             Label l2 = new Label { Text = "Download ThunderDock_EXE.zip to Downloads (auto-detected!) or pick/drop it manually.", Location = new Point(14, 32), Size = new Size(484, 22), Font = new Font("Segoe UI", 8.25f), ForeColor = Theme.TextMuted, BackColor = Theme.BgSurface };
             SmoothButton btnApplyFile = new SmoothButton("Install Update from File...", Theme.Accent, Theme.AccentHover, Theme.AccentSoft) { Location = new Point(14, 66), Size = new Size(220, 34) };
@@ -4146,7 +4755,7 @@ namespace ThunderDock
             localBox.Controls.Add(l1); localBox.Controls.Add(l2); localBox.Controls.Add(btnApplyFile); localBox.Controls.Add(btnScanDl);
             _contentHost.Controls.Add(localBox);
 
-            RoundedBox urlBox = new RoundedBox { Location = new Point(4, 280), Size = new Size(512, 134), FillColor = Theme.BgSurface, BorderColor = Theme.BorderSubtle, Radius = 10 };
+            RoundedBox urlBox = new RoundedBox { Location = new Point(4, 364), Size = new Size(512, 132), FillColor = Theme.BgSurface, BorderColor = Theme.BorderSubtle, Radius = 10 };
             Label u1 = new Label { Text = "Online Update URL (GitHub Repo / Raw .cs / Direct .zip)", Location = new Point(14, 10), AutoSize = true, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), ForeColor = Theme.TextPrimary, BackColor = Theme.BgSurface };
             Label u2 = new Label { Text = "Paste your GitHub repo link (https://github.com/user/repo) or a direct .zip / .cs link.", Location = new Point(14, 30), Size = new Size(484, 18), Font = new Font("Segoe UI", 8.25f), ForeColor = Theme.TextMuted, BackColor = Theme.BgSurface };
             TextBox txtUrl = new TextBox { Location = new Point(14, 54), Size = new Size(484, 24), Text = s.UpdateUrl ?? "", BackColor = Theme.BgInput, ForeColor = Theme.TextPrimary, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Consolas", 8.5f) };
@@ -4209,7 +4818,7 @@ namespace ThunderDock
             Label locNote = new Label
             {
                 Text = "Install folder: " + AppDomain.CurrentDomain.BaseDirectory + "\r\nData & Mods stored safely in: " + ModEngine.AppDataDir,
-                Location = new Point(6, 424),
+                Location = new Point(6, 504),
                 Size = new Size(510, 40),
                 Font = new Font("Consolas", 8f),
                 ForeColor = Theme.TextDim
@@ -4855,7 +5464,7 @@ namespace ThunderDock
         private readonly Label _lblCfgStatus;
         private readonly Label _lblStatus;
         private readonly RoundedSearchBox _searchBox;
-        private readonly SmoothFlowPanel _cardFlow;
+        private readonly VirtualModGrid _cardFlow;
         private readonly CoverImageBox _inspPic;
         private readonly Label _inspTitle;
         private readonly Label _inspMeta;
@@ -5455,7 +6064,20 @@ namespace ThunderDock
                 }
             };
 
-            _cardFlow = new SmoothFlowPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.BgWindow, Padding = new Padding(20, 8, 12, 20) };
+            _cardFlow = new VirtualModGrid { Dock = DockStyle.Fill, BackColor = Theme.BgWindow };
+            _cardFlow.OnBrowseClick = delegate { OpenLiveBrowser(GetLiveTabForCurrentMode()); };
+            _cardFlow.OnSelectMod = delegate(string modId) { SelectModWithoutRebuild(modId); };
+            _cardFlow.OnToggleMod = delegate(ModRecord mod)
+            {
+                try
+                {
+                    _engine.ToggleMod(mod.Id);
+                    if (mod.Type == "sound") AppendSoundLog((mod.Enabled ? "✓ Enabled sound mod: " : "○ Disabled sound mod: ") + mod.Name);
+                    ShowToast((mod.Enabled ? "Enabled " : "Disabled ") + mod.Name, mod.Enabled ? Theme.Emerald : Theme.Accent);
+                    RefreshAll();
+                }
+                catch (Exception ex) { MessageBox.Show(this, ex.Message, "ThunderDock", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            };
 
             _toastBox = new RoundedBox { Size = new Size(340, 38), FillColor = Theme.BgSidebar, BorderColor = Theme.Emerald, BorderThickness = 1, Radius = 19, Visible = false, Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
             _toastLabel = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 8.75f, FontStyle.Bold), ForeColor = Color.White, BackColor = Color.Transparent, AutoEllipsis = true };
@@ -5478,7 +6100,10 @@ namespace ThunderDock
                 using (Pen p = new Pen(Theme.BorderSubtle, 1)) e.Graphics.DrawLine(p, 0, 0, _footer.Width, 0);
             };
             _lblStatus = new Label { Text = "Ready — switch between USER SKINS and USER MODS in the top-left sidebar.", Dock = DockStyle.Fill, ForeColor = Theme.TextMuted, TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 8.5f) };
+            LinkLabel lblVerLink = new LinkLabel { Text = "ThunderDock " + SelfUpdater.CurrentVersion + " • Check Updates", Dock = DockStyle.Right, Width = 190, TextAlign = ContentAlignment.MiddleRight, Font = new Font("Segoe UI", 8.25f, FontStyle.Bold), LinkColor = Theme.EmeraldSoft, ActiveLinkColor = Color.White, VisitedLinkColor = Theme.EmeraldSoft, LinkBehavior = LinkBehavior.HoverUnderline };
+            lblVerLink.Click += delegate { OpenSettings("updates"); };
             _footer.Controls.Add(_lblStatus);
+            _footer.Controls.Add(lblVerLink);
 
             Controls.Add(_centerWrap);
             Controls.Add(_inspector);
@@ -5572,7 +6197,7 @@ namespace ThunderDock
                 dlTimer.Stop();
                 _toastTimer.Stop();
                 _updCountdownTimer.Stop();
-                Theme.DisposeChildren(_cardFlow);
+                _cardFlow.ClearBitmapCache();
                 _inspPic.ClearImage();
             };
 
@@ -6055,17 +6680,19 @@ namespace ThunderDock
             catch (Exception ex) { MessageBox.Show(this, ex.Message, "ThunderDock"); }
         }
 
-        private void OpenSettings()
+        private void OpenSettings(string initialTab)
         {
             using (SettingsDialog dlg = new SettingsDialog(_engine, delegate
             {
                 ApplyThemeAndLanguage();
                 RefreshAll();
-            }))
+            }, initialTab))
             {
                 dlg.ShowDialog(this);
             }
         }
+
+        private void OpenSettings() { OpenSettings(null); }
 
         private void ApplyThemeAndLanguage()
         {
@@ -6346,12 +6973,9 @@ namespace ThunderDock
 
         private void SelectModWithoutRebuild(string modId)
         {
-            string prev = _selectedModId;
+            if (_selectedModId == modId) return;
             _selectedModId = modId;
-            if (prev != null && _cardMap.ContainsKey(prev))
-                ApplyCardSelectionStyle(_cardMap[prev], false);
-            if (modId != null && _cardMap.ContainsKey(modId))
-                ApplyCardSelectionStyle(_cardMap[modId], true);
+            _cardFlow.SetSelectedId(modId);
             RefreshInspector();
         }
 
@@ -6378,38 +7002,10 @@ namespace ThunderDock
 
         private void RefreshGrid()
         {
-            int token = Interlocked.Increment(ref _gridToken);
             Size cs = GetCardSize();
-            _cardFlow.SuspendLayout();
-            Theme.DisposeChildren(_cardFlow);
-            _cardMap.Clear();
-
             bool isSkins = _workspaceMode == "skins";
-
-            if (_engine.Data.Settings.ShowBrowseCard)
-            {
-                RoundedBox browseCard = new RoundedBox
-                {
-                    Size = cs,
-                    Margin = new Padding(0, 0, 14, 14),
-                    FillColor = Theme.BgSidebar,
-                    BorderColor = isSkins ? Theme.Accent : Theme.Emerald,
-                    BorderThickness = 2,
-                    DashedBorder = true,
-                    Radius = 12,
-                    Cursor = Cursors.Hand
-                };
-                int midY = cs.Height / 2;
-                Label bPlus = new Label { Text = "+", Location = new Point(10, midY - 58), Size = new Size(cs.Width - 20, 38), TextAlign = ContentAlignment.MiddleCenter, Font = FontBrowsePlus, ForeColor = isSkins ? Theme.AccentSoft : Theme.EmeraldSoft, BackColor = browseCard.FillColor, Cursor = Cursors.Hand };
-                Label b1 = new Label { Text = isSkins ? "WT Live Skins" : "WT Live Mods", Location = new Point(10, midY - 16), Size = new Size(cs.Width - 20, 26), TextAlign = ContentAlignment.MiddleCenter, Font = FontBrowseTitle, ForeColor = Theme.TextPrimary, BackColor = browseCard.FillColor, Cursor = Cursors.Hand };
-                Label b2 = new Label { Text = isSkins ? "Browse vehicle camouflages\r\nwith 1-click install" : "Browse sound mods, sights\r\n& missions with 1-click install", Location = new Point(10, midY + 12), Size = new Size(cs.Width - 20, 38), TextAlign = ContentAlignment.MiddleCenter, Font = FontBrowseSub, ForeColor = Theme.TextMuted, BackColor = browseCard.FillColor, Cursor = Cursors.Hand };
-                EventHandler openEvt = delegate { OpenLiveBrowser(GetLiveTabForCurrentMode()); };
-                browseCard.Click += openEvt; bPlus.Click += openEvt; b1.Click += openEvt; b2.Click += openEvt;
-                browseCard.Controls.Add(bPlus); browseCard.Controls.Add(b1); browseCard.Controls.Add(b2);
-                _cardFlow.Controls.Add(browseCard);
-            }
-
             string q = _searchBox.Inner.Text.Trim().ToLowerInvariant();
+            List<ModRecord> filtered = new List<ModRecord>();
             foreach (ModRecord mod in _engine.ActiveMods)
             {
                 if (isSkins && mod.Type != "userskin") continue;
@@ -6418,148 +7014,9 @@ namespace ThunderDock
                 if (_stateFilter == "on" && !mod.Enabled) continue;
                 if (_stateFilter == "off" && mod.Enabled) continue;
                 if (q.Length > 0 && !mod.Name.ToLowerInvariant().Contains(q)) continue;
-                RoundedBox c = CreateModCard(mod, token, cs);
-                _cardMap[mod.Id] = c;
-                _cardFlow.Controls.Add(c);
+                filtered.Add(mod);
             }
-            _cardFlow.ResumeLayout();
-        }
-
-        private RoundedBox CreateModCard(ModRecord mod, int token, Size cs)
-        {
-            bool sel = mod.Id == _selectedModId;
-            RoundedBox card = new RoundedBox
-            {
-                Size = cs,
-                Margin = new Padding(0, 0, 14, 14),
-                FillColor = sel ? Theme.BgSelected : Theme.BgSurface,
-                BorderColor = sel ? Theme.Accent : Theme.BorderSubtle,
-                BorderThickness = sel ? 2 : 1,
-                Radius = 12,
-                Cursor = Cursors.Hand
-            };
-
-            int imgH = cs.Height - 78;
-            Color[] bCols = Theme.GetBadgeColors(mod.Type);
-            CoverImageBox cover = new CoverImageBox
-            {
-                Location = new Point(2, 2),
-                Size = new Size(cs.Width - 4, imgH),
-                TopRadius = 11,
-                PlaceholderText = Theme.GetTypeLabel(mod.Type),
-                GradStart = bCols[0],
-                GradEnd = Theme.BgInput,
-                TopLeftBadge = Theme.GetTypeLabel(mod.Type),
-                TopLeftBg = bCols[0],
-                TopLeftFg = bCols[1]
-            };
-
-            if (!string.IsNullOrEmpty(mod.Thumbnail) && File.Exists(mod.Thumbnail))
-            {
-                string thumbPath = mod.Thumbnail;
-                int cw = cs.Width - 4;
-                int ch = imgH;
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    Image raw = WTLiveClient.LoadImageFromPathOrUrl(thumbPath);
-                    if (raw == null) return;
-                    Bitmap scaled = Theme.ResizeCover(raw, cw, ch);
-                    raw.Dispose();
-                    if (scaled == null) return;
-                    if (IsDisposed || cover.IsDisposed || token != _gridToken) { scaled.Dispose(); return; }
-                    try
-                    {
-                        BeginInvoke((Action)delegate
-                        {
-                            if (IsDisposed || cover.IsDisposed || token != _gridToken) { scaled.Dispose(); return; }
-                            cover.SetImage(scaled);
-                        });
-                    }
-                    catch { scaled.Dispose(); }
-                });
-            }
-            else if (mod.Type == "userskin" || mod.Type == "usersight")
-            {
-                ModRecord modRef = mod;
-                string wtDirSnap = _engine.ActiveWtDir;
-                int cw = cs.Width - 4;
-                int ch = imgH;
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    string vehId;
-                    string vehPath = VehicleArtResolver.GetOrFetchVehicleImagePath(modRef, wtDirSnap, out vehId);
-                    if (string.IsNullOrEmpty(vehPath) || !File.Exists(vehPath)) return;
-                    Image raw = WTLiveClient.LoadImageFromPathOrUrl(vehPath);
-                    if (raw == null) return;
-                    Bitmap scaled = Theme.ResizeVehicleStudio(raw, cw, ch);
-                    raw.Dispose();
-                    if (scaled == null) return;
-                    if (IsDisposed || cover.IsDisposed || token != _gridToken) { scaled.Dispose(); return; }
-                    try
-                    {
-                        BeginInvoke((Action)delegate
-                        {
-                            if (IsDisposed || cover.IsDisposed || token != _gridToken) { scaled.Dispose(); return; }
-                            cover.SetImage(scaled);
-                        });
-                    }
-                    catch { scaled.Dispose(); }
-                });
-            }
-
-            Label name = new Label { Text = mod.Name, Location = new Point(12, imgH + 10), Size = new Size(cs.Width - 24, 22), Font = FontCardTitle, ForeColor = Theme.TextPrimary, BackColor = card.FillColor, AutoEllipsis = true, Cursor = Cursors.Hand };
-            Label sub = new Label { Text = (mod.Enabled ? "● " + I18n.T("active") : "○ " + I18n.T("disabled")) + "  •  " + mod.InstalledAt, Location = new Point(12, imgH + 37), Size = new Size(cs.Width - 76, 18), Font = FontCardSub, ForeColor = mod.Enabled ? Theme.EmeraldSoft : Theme.TextDim, BackColor = card.FillColor, AutoEllipsis = true, Cursor = Cursors.Hand };
-
-            PillSwitch sw = new PillSwitch(mod.Enabled) { Location = new Point(cs.Width - 56, imgH + 34) };
-            sw.Click += delegate
-            {
-                try
-                {
-                    _engine.ToggleMod(mod.Id);
-                    if (mod.Type == "sound") AppendSoundLog((mod.Enabled ? "✓ Enabled sound mod: " : "○ Disabled sound mod: ") + mod.Name);
-                    ShowToast((mod.Enabled ? "Enabled " : "Disabled ") + mod.Name, mod.Enabled ? Theme.Emerald : Theme.Accent);
-                    RefreshAll();
-                }
-                catch (Exception ex) { MessageBox.Show(this, ex.Message, "ThunderDock", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
-            };
-
-            EventHandler enterH = delegate
-            {
-                if (mod.Id != _selectedModId)
-                {
-                    card.FillColor = Theme.BgSurfaceHov;
-                    card.BorderColor = Theme.BorderHover;
-                    name.BackColor = Theme.BgSurfaceHov;
-                    sub.BackColor = Theme.BgSurfaceHov;
-                    card.Invalidate();
-                }
-            };
-            EventHandler leaveH = delegate
-            {
-                if (!card.ClientRectangle.Contains(card.PointToClient(Cursor.Position)) && mod.Id != _selectedModId)
-                {
-                    card.FillColor = Theme.BgSurface;
-                    card.BorderColor = Theme.BorderSubtle;
-                    name.BackColor = Theme.BgSurface;
-                    sub.BackColor = Theme.BgSurface;
-                    card.Invalidate();
-                }
-            };
-
-            EventHandler selEvt = delegate { SelectModWithoutRebuild(mod.Id); };
-            foreach (Control c in new Control[] { card, cover, name, sub })
-            {
-                c.MouseEnter += enterH;
-                c.MouseLeave += leaveH;
-                c.Click += selEvt;
-            }
-            sw.MouseLeave += leaveH;
-
-            card.Controls.Add(cover);
-            card.Controls.Add(name);
-            card.Controls.Add(sub);
-            card.Controls.Add(sw);
-            return card;
+            _cardFlow.SetData(filtered, cs, _engine.Data.Settings.ShowBrowseCard, isSkins, _selectedModId, _engine.ActiveWtDir);
         }
 
         private void RefreshInspector()
