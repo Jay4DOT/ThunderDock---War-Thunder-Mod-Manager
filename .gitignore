@@ -1,0 +1,10 @@
+# Build outputs
+bin/
+obj/
+.vs/
+
+# Release binaries & archives (published on GitHub Releases, never committed to repo root)
+*.exe
+*.zip
+*.pdb
+SHA256SUMS.txt

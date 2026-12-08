@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>latest</LangVersion>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <ApplicationIcon>ThunderDock.ico</ApplicationIcon>
+    <ApplicationManifest>ThunderDock.manifest</ApplicationManifest>
+    <AssemblyName>ThunderDock</AssemblyName>
+    <RootNamespace>ThunderDock</RootNamespace>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <NoWarn>SYSLIB0014;CA1416</NoWarn>
+  </PropertyGroup>
+
+</Project>
