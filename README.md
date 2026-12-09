@@ -1,9 +1,5 @@
 # ThunderDock — War Thunder Mod Manager
 
-[[https://img.shields.io/github/v/release/Jay4DOT/ThunderDock---War-Thunder-Mod-Manager?style=for-the-badge&color=e63946]](https://github.com/Jay4DOT/ThunderDock---War-Thunder-Mod-Manager/releases/latest)
-[[https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=for-the-badge]](https://github.com/Jay4DOT/ThunderDock---War-Thunder-Mod-Manager/releases/latest)
-[[https://img.shields.io/github/license/Jay4DOT/ThunderDock---War-Thunder-Mod-Manager?style=for-the-badge]](LICENSE)
-
 A fast, standalone, 100% open-source Windows mod manager for **War Thunder** with a dark Tactical Avionics HUD. Install, organize, toggle, and verify UserSkins, UserSights, Sound Mods, Custom Hangars, Localizations, and Missions in one click.
 
 > **[Download Latest Release (ThunderDock.exe)](https://github.com/Jay4DOT/ThunderDock---War-Thunder-Mod-Manager/releases/latest)** — 1-click standalone `.exe`, no `.NET` install or setup required.
