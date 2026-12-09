@@ -1,10 +1,10 @@
-# ThunderDock v6.0 — War Thunder Mod Manager
+# ThunderDock v6.2 — War Thunder Mod Manager
 
 **ThunderDock** is a fast, standalone Windows 10/11 desktop mod manager for **War Thunder** with a Tactical Avionics HUD dark UI, built-in WT Live Armory browser, Steam-style Downloads Manager, Mod Load Order & Sound Mod Priority Overrides, and automatic Mod Health & Update checks.
 
 ## 1-Click Install (No Prerequisites Required)
 1. Go to the [Releases](https://github.com/Jay4DOT/ThunderDock---War-Thunder-Mod-Manager/releases/latest) page.
-2. Download `ThunderDock.exe` (or `ThunderDock_v6.0.zip`).
+2. Download `ThunderDock.exe` (or `ThunderDock_v6.2.zip`).
 3. Double-click `ThunderDock.exe` — no `.NET` install or extra setup required (self-contained `.NET 8` single-file executable).
 
 ## Security & Verification

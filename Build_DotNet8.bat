@@ -50,8 +50,12 @@ dotnet publish ThunderDock.csproj -c Release -r win-x64 --self-contained true -p
 if not "%errorlevel%"=="0" goto :build_failed
 if not exist "%~dp0publish\ThunderDock.exe" goto :build_failed
 
+echo Generating SHA256SUMS.txt...
+powershell -NoProfile -Command "$h = (Get-FileHash -Algorithm SHA256 '%~dp0publish\ThunderDock.exe').Hash.ToLower(); Set-Content -Path '%~dp0publish\SHA256SUMS.txt' -Value ($h + '  ThunderDock.exe') -Encoding ASCII"
+
 echo.
-echo SUCCESS! Built publish\ThunderDock.exe
+echo SUCCESS! Built publish\ThunderDock.exe and publish\SHA256SUMS.txt
+echo Upload BOTH ThunderDock.exe and SHA256SUMS.txt to your GitHub Release.
 explorer.exe /select,"%~dp0publish\ThunderDock.exe"
 pause
 exit /b 0
