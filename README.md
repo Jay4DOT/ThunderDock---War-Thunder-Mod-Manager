@@ -14,7 +14,7 @@ A fast, standalone, 100% open-source Windows mod manager for **War Thunder** wit
 
 | Hangar & UserSkins Grid | Built-In WT Live Store |
 | :---: | :---: |
-| [screenshots/hangar.png] | [screenshots/wtlive.png] |
+| [<img width="2559" height="1385" alt="Screenshot 2026-12-08 210609" src="https://github.com/user-attachments/assets/d675768f-849d-488d-97c9-0c2a7a2a71a1" />] | [<img width="2559" height="1390" alt="Screenshot 2026-12-08 210647" src="https://github.com/user-attachments/assets/3bf83e7e-fb77-42b4-83fd-87499ded9d0e" />] |
 
 [screenshots/tools.png]
 
